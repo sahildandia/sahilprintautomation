@@ -13,16 +13,28 @@ interface PrinterIn {
 
 /** Agent heartbeat every ~15s: reports printers + their states. */
 export async function POST(req: Request) {
-  const b = (await req.json().catch(() => ({}))) as { version?: string; printers?: PrinterIn[] };
+  const b = (await req.json().catch(() => ({}))) as {
+    version?: string;
+    printers?: PrinterIn[];
+    selectedPrinter?: string;
+  };
   if (!hasServiceRoleKey()) {
     const token = req.headers.get("authorization")?.replace(/^Bearer\s+/i, "");
     if (!token) return unauthorized();
     const db = createPublicClient();
-    const { data, error } = await db.rpc("rpc_agent_heartbeat", {
+    let { data, error } = await db.rpc("rpc_agent_heartbeat", {
       p_token: token,
-      p_version: b.version ?? "1.0.0",
+      p_version: b.version ?? "1.2.0",
       p_printers: (b.printers ?? []).slice(0, 30),
+      p_selected_printer: b.selectedPrinter ?? null,
     });
+    if (error?.code === "PGRST202") {
+      ({ data, error } = await db.rpc("rpc_agent_heartbeat", {
+        p_token: token,
+        p_version: b.version ?? "1.2.0",
+        p_printers: (b.printers ?? []).slice(0, 30),
+      }));
+    }
     if (error || !data) return unauthorized();
     return NextResponse.json(data);
   }
@@ -50,7 +62,26 @@ export async function POST(req: Request) {
       { onConflict: "shop_id,system_name" },
     );
   }
+
+  const { data: existingDef } = await db
+    .from("shop_printers")
+    .select("system_name")
+    .eq("shop_id", agent.shop_id)
+    .eq("is_default", true)
+    .maybeSingle();
+
+  let defaultPrinter = existingDef?.system_name ?? null;
+  if (!defaultPrinter && b.selectedPrinter) {
+    const { data: updated } = await db
+      .from("shop_printers")
+      .update({ is_default: true })
+      .eq("shop_id", agent.shop_id)
+      .eq("system_name", b.selectedPrinter)
+      .select("system_name")
+      .maybeSingle();
+    defaultPrinter = updated?.system_name ?? null;
+  }
+
   const { data: shop } = await db.from("shops").select("auto_print_paused").eq("id", agent.shop_id).single();
-  const { data: sel } = await db.from("shop_printers").select("system_name").eq("shop_id", agent.shop_id).eq("is_default", true).maybeSingle();
-  return NextResponse.json({ paused: !!shop?.auto_print_paused, defaultPrinter: sel?.system_name ?? null });
+  return NextResponse.json({ paused: !!shop?.auto_print_paused, defaultPrinter });
 }

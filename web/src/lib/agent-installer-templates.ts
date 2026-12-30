@@ -53,8 +53,9 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -Command ^
 pause
 `;
 
-const INSTALLER_PS1 = `param([switch]$Simulate)
+const INSTALLER_PS1 = `param([switch]$Simulate, [switch]$BackgroundOnly)
 $ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"
 
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $setupPath = Join-Path $scriptDir "agent-setup.json"
@@ -88,8 +89,19 @@ if ($Simulate) {
 Write-Host "=====================================================" -ForegroundColor Cyan
 Write-Host ""
 
+function Download-FileWithProgress([string]$Url, [string]$OutFile) {
+  $curl = Join-Path $env:SystemRoot "System32\\curl.exe"
+  if (Test-Path $curl) {
+    & $curl -fL --progress-bar -A "Mozilla/5.0" -o $OutFile $Url
+    if ($LASTEXITCODE -ne 0) {
+      throw "Download failed from $Url"
+    }
+  } else {
+    Invoke-WebRequest -Uri $Url -OutFile $OutFile -UseBasicParsing -UserAgent "Mozilla/5.0"
+  }
+}
+
 function Find-RealPython {
-  # Check common per-user & system install paths first (works immediately after install without reboot)
   $candidates = @()
   $candidates += Get-ChildItem "$env:LOCALAPPDATA\\Programs\\Python\\Python3*\\python.exe" -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -ExpandProperty FullName
   $candidates += Get-ChildItem "C:\\Program Files\\Python3*\\python.exe" -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -ExpandProperty FullName
@@ -112,42 +124,37 @@ function Find-RealPython {
   return $null
 }
 
-# Step 1: Ensure Python 3.12 is installed
+# Step 1: Ensure Python 3.12 is installed (direct installer with live progress bar — no winget hang)
 Write-Host "[1/5] Checking Python..." -ForegroundColor Cyan
 $py = Find-RealPython
 if (-not $py) {
-  Write-Host "      Python not found. Installing Python 3.12 automatically..." -ForegroundColor Yellow
-  if (Get-Command winget -ErrorAction SilentlyContinue) {
-    try {
-      winget install -e --id Python.Python.3.12 --scope user --silent --accept-source-agreements --accept-package-agreements | Out-Null
-    } catch {}
-    $py = Find-RealPython
-  }
-  if (-not $py) {
-    Write-Host "      Downloading official Python 3.12 installer..." -ForegroundColor Yellow
-    $pySetup = Join-Path $env:TEMP "python-3.12.8-amd64.exe"
-    Invoke-WebRequest -Uri "https://www.python.org/ftp/python/3.12.8/python-3.12.8-amd64.exe" -OutFile $pySetup -UseBasicParsing
-    Start-Process -FilePath $pySetup -ArgumentList "/quiet InstallAllUsers=0 PrependPath=1 Include_test=0" -Wait
-    Remove-Item $pySetup -Force -ErrorAction SilentlyContinue
-    $py = Find-RealPython
-  }
+  Write-Host "      Python not found. Downloading official Python 3.12 installer..." -ForegroundColor Yellow
+  $pySetup = Join-Path $env:TEMP "python-3.12.8-amd64.exe"
+  Download-FileWithProgress -Url "https://www.python.org/ftp/python/3.12.8/python-3.12.8-amd64.exe" -OutFile $pySetup
+  Write-Host "      Running Python 3.12 installer (takes ~20-30 seconds)..." -ForegroundColor Yellow
+  Start-Process -FilePath $pySetup -ArgumentList "/quiet InstallAllUsers=0 PrependPath=1 Include_test=0" -Wait
+  Remove-Item $pySetup -Force -ErrorAction SilentlyContinue
+  $py = Find-RealPython
   if (-not $py) {
     throw "Could not install Python automatically. Please install Python 3.12 from https://www.python.org/downloads/ and re-run Start-SahilPrint-Agent.bat."
   }
 }
 Write-Host "      OK: $py" -ForegroundColor Green
 
-# Step 2: Copy agent files & install dependencies
+# Step 2: Copy agent files & install dependencies (live output)
 Write-Host "[2/5] Installing Print Agent components..." -ForegroundColor Cyan
 Copy-Item (Join-Path $scriptDir "agent.py") (Join-Path $appDir "agent.py") -Force
 Copy-Item (Join-Path $scriptDir "printing.py") (Join-Path $appDir "printing.py") -Force
 Copy-Item (Join-Path $scriptDir "requirements.txt") (Join-Path $appDir "requirements.txt") -Force
 
 if (-not (Test-Path $venvPy)) {
+  Write-Host "      Creating isolated Python environment..." -ForegroundColor Gray
   & $py -m venv $venvDir
 }
-& $venvPy -m pip install --quiet --upgrade pip | Out-Null
-& $venvPy -m pip install --quiet -r (Join-Path $appDir "requirements.txt") | Out-Null
+& $venvPy -m pip install --disable-pip-version-check --no-input -r (Join-Path $appDir "requirements.txt")
+if ($LASTEXITCODE -ne 0) {
+  throw "Failed to install Python dependencies (requests / pywin32)."
+}
 Write-Host "      OK: Dependencies ready." -ForegroundColor Green
 
 # Step 3: Ensure SumatraPDF is available (real printing only)
@@ -161,24 +168,35 @@ if (-not $Simulate) {
   $sumatra = $sumatraTargets | Where-Object { Test-Path $_ } | Select-Object -First 1
   if (-not $sumatra) {
     Write-Host "      Downloading SumatraPDF portable..." -ForegroundColor Yellow
-    try {
-      $zipPath = Join-Path $env:TEMP "SumatraPDF-portable.zip"
-      $tmpDir = Join-Path $env:TEMP "SumatraPDF-extract"
-      if (Test-Path $tmpDir) { Remove-Item $tmpDir -Recurse -Force }
-      Invoke-WebRequest -Uri "https://www.sumatrapdfreader.org/dl/rel/3.5.2/SumatraPDF-3.5.2-64.zip" -OutFile $zipPath -UseBasicParsing
-      Expand-Archive -Path $zipPath -DestinationPath $tmpDir -Force
-      $exe = Get-ChildItem $tmpDir -Filter "SumatraPDF*.exe" | Select-Object -First 1
-      if ($exe) {
-        Copy-Item $exe.FullName (Join-Path $appDir "SumatraPDF.exe") -Force
-        $sumatra = Join-Path $appDir "SumatraPDF.exe"
+    $zipPath = Join-Path $env:TEMP "SumatraPDF-portable.zip"
+    $tmpDir = Join-Path $env:TEMP "SumatraPDF-extract"
+    $urls = @(
+      "https://www.sumatrapdfreader.org/dl/rel/3.5.2/SumatraPDF-3.5.2-64.zip",
+      "https://www.sumatrapdfreader.org/dl/rel/3.6.1/SumatraPDF-3.6.1-64.zip"
+    )
+    foreach ($u in $urls) {
+      try {
+        if (Test-Path $tmpDir) { Remove-Item $tmpDir -Recurse -Force }
+        Download-FileWithProgress -Url $u -OutFile $zipPath
+        Expand-Archive -Path $zipPath -DestinationPath $tmpDir -Force
+        $exe = Get-ChildItem $tmpDir -Filter "SumatraPDF*.exe" | Select-Object -First 1
+        if ($exe) {
+          Copy-Item $exe.FullName (Join-Path $appDir "SumatraPDF.exe") -Force
+          $sumatra = Join-Path $appDir "SumatraPDF.exe"
+          break
+        }
+      } catch {
+        Write-Host "      Retrying with fallback SumatraPDF mirror..." -ForegroundColor Yellow
       }
-      Remove-Item $zipPath -Force -ErrorAction SilentlyContinue
-      Remove-Item $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
-    } catch {
-      Write-Host "      Note: Could not download SumatraPDF automatically. Install it later if needed." -ForegroundColor Yellow
     }
+    Remove-Item $zipPath -Force -ErrorAction SilentlyContinue
+    Remove-Item $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
   }
-  if ($sumatra) { Write-Host "      OK: $sumatra" -ForegroundColor Green }
+  if ($sumatra) {
+    Write-Host "      OK: $sumatra" -ForegroundColor Green
+  } else {
+    Write-Host "      Warning: Could not download SumatraPDF automatically. Install it from sumatrapdfreader.org before real printing." -ForegroundColor Yellow
+  }
 } else {
   Write-Host "[3/5] Skipping SumatraPDF (Virtual Test Simulator mode)." -ForegroundColor Gray
 }
@@ -191,7 +209,7 @@ if (Test-Path $cfgPath) {
     $cfg = Get-Content $cfgPath -Raw | ConvertFrom-Json
     if ($cfg.token -and ($cfg.base.TrimEnd("/") -eq $serverUrl)) {
       $headers = @{ Authorization = "Bearer $($cfg.token)" }
-      $null = Invoke-RestMethod -Method Post -Uri "$serverUrl/api/agent/heartbeat" -Headers $headers -ContentType "application/json" -Body '{"version":"1.1.0","printers":[]}' -TimeoutSec 10
+      $null = Invoke-RestMethod -Method Post -Uri "$serverUrl/api/agent/heartbeat" -Headers $headers -ContentType "application/json" -Body '{"version":"1.2.0","printers":[]}' -TimeoutSec 10
       $alreadyPaired = $true
     }
   } catch {
@@ -221,8 +239,8 @@ if (-not $alreadyPaired) {
 
 # Step 5: Register auto-start at Windows login + Desktop shortcut
 Write-Host "[5/5] Setting up automatic startup & Desktop shortcut..." -ForegroundColor Cyan
+$taskArg = if ($Simulate) { "\`"$agentScript\`" --simulate" } else { "\`"$agentScript\`"" }
 try {
-  $taskArg = if ($Simulate) { "\`"$agentScript\`" --simulate" } else { "\`"$agentScript\`"" }
   $action = New-ScheduledTaskAction -Execute $venvPyw -Argument $taskArg -WorkingDirectory $appDir
   $trigger = New-ScheduledTaskTrigger -AtLogOn
   $settings = New-ScheduledTaskSettingsSet -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -StartWhenAvailable
@@ -248,6 +266,12 @@ Write-Host "   Keep this window open (or restart PC to run silently)." -Foregrou
 Write-Host "   Logs: $appDir\\agent.log" -ForegroundColor Gray
 Write-Host "=====================================================" -ForegroundColor Green
 Write-Host ""
+
+if ($BackgroundOnly) {
+  Start-Process -FilePath $venvPyw -ArgumentList $taskArg -WorkingDirectory $appDir
+  Write-Host "Started SahilPrint Print Agent in the background." -ForegroundColor Green
+  exit 0
+}
 
 $runArgs = @($agentScript)
 if ($Simulate) { $runArgs += "--simulate" }

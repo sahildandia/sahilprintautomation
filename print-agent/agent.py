@@ -7,6 +7,7 @@ Honesty note: "accepted_by_spooler" means Windows queued the job. "printed_uncon
 spooler queue drained without error. Neither proves paper came out; the shop confirms collection.
 """
 import argparse
+import ctypes
 import hashlib
 import json
 import logging
@@ -19,8 +20,9 @@ from pathlib import Path
 
 import requests
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 SIM_PRINTER_NAME = "SahilPrint Virtual Printer (Simulated)"
+VIRTUAL_PRINTER_KEYWORDS = ("microsoft print to pdf", "xps document writer", "onenote", "fax")
 APP_DIR = Path(os.environ.get("APPDATA", str(Path.home()))) / "SahilPrintAgent"
 CONFIG = APP_DIR / "config.json"
 APP_DIR.mkdir(parents=True, exist_ok=True)
@@ -75,8 +77,19 @@ def pair(
         printers = _printing().list_printers()
         if auto_printer:
             default_name = _printing().default_printer_name()
-            names = [p["name"] for p in printers]
-            if default_name and default_name in names:
+            real_printers = [
+                p for p in printers
+                if not any(k in p["name"].lower() for k in VIRTUAL_PRINTER_KEYWORDS)
+            ]
+            real_names = [p["name"] for p in real_printers]
+            online_real = [p["name"] for p in real_printers if p.get("online")]
+            if default_name and default_name in real_names:
+                cfg["printer"] = default_name
+            elif online_real:
+                cfg["printer"] = online_real[0]
+            elif real_printers:
+                cfg["printer"] = real_printers[0]["name"]
+            elif default_name:
                 cfg["printer"] = default_name
             elif printers:
                 cfg["printer"] = printers[0]["name"]
@@ -127,7 +140,14 @@ class Agent:
         else:
             printers = _printing().list_printers()
 
-        r = self.post("/api/agent/heartbeat", {"version": VERSION, "printers": printers})
+        r = self.post(
+            "/api/agent/heartbeat",
+            {
+                "version": VERSION,
+                "printers": printers,
+                "selectedPrinter": self.cfg.get("printer"),
+            },
+        )
         if r.status_code == 401:
             sys.exit("Agent token revoked. Re-pair this PC.")
         r.raise_for_status()
@@ -221,6 +241,13 @@ class Agent:
         Path(tempfile.gettempdir(), f"sp_{jid}.pdf").unlink(missing_ok=True)
 
     def run(self):
+        self._mutex = None
+        if os.name == "nt":
+            kernel32 = ctypes.windll.kernel32
+            self._mutex = kernel32.CreateMutexW(None, False, "Local\\SahilPrintAgentMutex")
+            if kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+                log.info("SahilPrint Agent is already running in the background.")
+                sys.exit(0)
         mode = "SIMULATE (virtual printer)" if self.simulate else f"LIVE printer='{self.cfg.get('printer')}'"
         log.info("Agent %s started [%s] -> %s", VERSION, mode, self.base)
         backoff = 1
